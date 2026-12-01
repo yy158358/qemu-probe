@@ -4,41 +4,64 @@ on: [push, workflow_dispatch]
 jobs:
   x86_64:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: x86 环境
         run: |
-          echo "arch: $(uname -m)"
-          echo "nproc: $(nproc)"
+          echo "arch: $(uname -m) / nproc: $(nproc)"
           echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 qemu-utils >/dev/null 2>&1 || echo "apt qemu failed"
           qemu-system-x86_64 --version | head -1
           ls -l /dev/kvm 2>&1 || echo "NO_DEV_KVM"
-      - name: KVM 是否真的可用
+          id
+      - name: 放开 /dev/kvm 权限
         run: |
+          sudo chmod 666 /dev/kvm && echo "chmod ok"
+          ls -l /dev/kvm
           printf '{"execute":"qmp_capabilities"}\n{"execute":"query-kvm"}\n' > /tmp/qmp.in
           timeout 30 qemu-system-x86_64 -accel kvm -m 256 -display none -S -qmp stdio < /tmp/qmp.in > /tmp/qmp.out 2>&1 || true
           cat /tmp/qmp.out
           if grep -qE '"enabled": *true' /tmp/qmp.out; then echo "RESULT: KVM_ENABLED"; else echo "RESULT: KVM_UNAVAILABLE"; fi
+      - name: 真启动一台 KVM 虚拟机
+        run: |
+          ls /boot/vmlinuz-* 2>/dev/null | head -3
+          K=$(ls /boot/vmlinuz-* 2>/dev/null | head -1)
+          if [ -n "$K" ]; then
+            timeout 60 qemu-system-x86_64 -accel kvm -cpu host -m 512 -nographic -no-reboot \
+              -kernel "$K" -append "console=ttyS0 panic=1" 2>&1 | head -25 || true
+            echo "RESULT: BOOT_ATTEMPTED"
+          else
+            echo "RESULT: NO_KERNEL_IMAGE"
+          fi
 
   arm64:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: arm64 环境
         run: |
-          echo "arch: $(uname -m)"
-          echo "nproc: $(nproc)"
-          echo "cpu: $(grep -m1 -E 'model name|Processor' /proc/cpuinfo | cut -d: -f2)"
+          echo "arch: $(uname -m) / nproc: $(nproc)"
           echo "mem: $(free -m | awk 'NR==2{print $2}') MB"
+          echo "cpuinfo: $(grep -m1 -E 'model name|Processor|CPU implementer' /proc/cpuinfo)"
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-arm qemu-utils >/dev/null 2>&1 || echo "apt qemu failed"
           qemu-system-aarch64 --version | head -1
           ls -l /dev/kvm 2>&1 || echo "NO_DEV_KVM"
-      - name: KVM 是否真的可用
+      - name: KVM 是否真的可用（指定 machine）
         run: |
+          sudo chmod 666 /dev/kvm 2>/dev/null || echo "no kvm device to chmod"
           printf '{"execute":"qmp_capabilities"}\n{"execute":"query-kvm"}\n' > /tmp/qmp.in
-          timeout 30 qemu-system-aarch64 -accel kvm -m 256 -display none -S -qmp stdio < /tmp/qmp.in > /tmp/qmp.out 2>&1 || true
+          timeout 30 qemu-system-aarch64 -machine virt -accel kvm -m 256 -display none -S -qmp stdio < /tmp/qmp.in > /tmp/qmp.out 2>&1 || true
           cat /tmp/qmp.out
           if grep -qE '"enabled": *true' /tmp/qmp.out; then echo "RESULT: KVM_ENABLED"; else echo "RESULT: KVM_UNAVAILABLE"; fi
+      - name: TCG（纯软件模拟）能否跑
+        run: |
+          timeout 30 qemu-system-aarch64 -machine virt -accel tcg -m 256 -display none -S -qmp stdio < /tmp/qmp.in > /tmp/qmp-tcg.out 2>&1 || true
+          grep -oE '"enabled": *(true|false)' /tmp/qmp-tcg.out | head -1
+          echo "RESULT: TCG_TESTED"
+      - name: 原生跑 arm64 二进制
+        run: |
+          echo 'int main(){return 42;}' > /tmp/t.c
+          (gcc /tmp/t.c -o /tmp/t && /tmp/t; echo "exit=$?") || echo "no gcc"
+          file /bin/ls
